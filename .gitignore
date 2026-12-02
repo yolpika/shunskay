@@ -1,0 +1,32 @@
+# Cargo build output
+/target/
+
+# Rust/Cargo local state
+rustc-ice-*.txt
+**/*.rs.bk
+
+# Personal shunskay configuration
+/config.json
+
+# Windows
+Thumbs.db
+Desktop.ini
+*.lnk
+$RECYCLE.BIN/
+
+# Visual Studio / VS Code
+.vs/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.suo
+*.user
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
