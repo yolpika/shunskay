@@ -12,11 +12,7 @@ use ratatui::{
     Terminal,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    io::{self, stdout},
-    process::Command,
-};
+use std::{fs, io::stdout, process::Command};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct CommandItem {
@@ -36,14 +32,15 @@ struct App {
     config: Config,
     filter_text: String,
     selected_index: usize,
-    should_quit: bool,
-    executed_item: Option<CommandItem>,
+    status_message: Option<String>,
 }
 
 impl App {
     fn new() -> Self {
         let config = match fs::read_to_string("config.json") {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_else(|_| Self::default_config()),
+            Ok(content) => {
+                serde_json::from_str(&content).unwrap_or_else(|_| Self::default_config())
+            }
             Err(_) => Self::default_config(),
         };
 
@@ -51,8 +48,7 @@ impl App {
             config,
             filter_text: String::new(),
             selected_index: 0,
-            should_quit: false,
-            executed_item: None,
+            status_message: None,
         }
     }
 
@@ -84,15 +80,50 @@ impl App {
             .enumerate()
             .filter(|(_, cmd)| {
                 self.filter_text.is_empty()
-                    || cmd.name.to_lowercase().contains(&self.filter_text.to_lowercase())
+                    || cmd
+                        .name
+                        .to_lowercase()
+                        .contains(&self.filter_text.to_lowercase())
             })
             .collect()
     }
+}
 
-    fn on_key(&self, key: KeyCode) {
-        // Handle key events (implemented in main event loop)
-        let _ = key;
+fn execute_item(item: &CommandItem) -> Result<(), String> {
+    match item.r#type.as_str() {
+        "url" => {
+            let target = item
+                .target
+                .as_deref()
+                .ok_or_else(|| "URL action is missing its target".to_string())?;
+            Command::new("rundll32.dll")
+                .args(["url.dll,FileProtocolHandler", target])
+                .spawn()
+                .map_err(|error| error.to_string())?;
+        }
+        "exec" => {
+            let command_name = item
+                .command
+                .as_deref()
+                .ok_or_else(|| "Exec action is missing its command".to_string())?;
+            let mut command = Command::new("cmd.exe");
+            command
+                .arg("/c")
+                .arg("start")
+                .arg("cmd.exe")
+                .arg("/k")
+                .arg(command_name);
+            if let Some(args) = &item.args {
+                command.args(args);
+            }
+            command.spawn().map_err(|error| error.to_string())?;
+        }
+        action_type => {
+            return Err(format!("Unsupported action type: {action_type}"));
+        }
     }
+
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -105,6 +136,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut app = App::new();
 
+    while event::poll(std::time::Duration::ZERO)? {
+        event::read()?;
+    }
+
     // Main event loop
     loop {
         terminal.draw(|f| {
@@ -115,7 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Constraint::Min(5),    // List view
                     Constraint::Length(2), // Status/Help
                 ])
-                .split(f.size());
+                .split(f.area());
 
             // 1. Search Box
             let search_text = format!("Search: {}", app.filter_text);
@@ -135,7 +170,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         format!("  {}", cmd.name)
                     };
                     let style = if display_idx == app.selected_index {
-                        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(Color::White)
                     };
@@ -143,24 +180,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .collect();
 
-            let list_widget = List::new(items)
-                .block(Block::default().borders(Borders::ALL).title("Commands"));
+            let list_widget =
+                List::new(items).block(Block::default().borders(Borders::ALL).title("Commands"));
             f.render_widget(list_widget, chunks[1]);
 
             // 3. Help Footer
-            let help_text = "Type to filter | Up/Down: Navigate | Enter: Execute | Esc: Quit";
-            let help_widget = Paragraph::new(help_text)
-                .style(Style::default().fg(Color::DarkGray));
+            let help_text = app
+                .status_message
+                .as_deref()
+                .unwrap_or("Type to filter | Up/Down: Navigate | Enter: Run | Esc: Quit");
+            let help_widget = Paragraph::new(help_text).style(Style::default().fg(Color::DarkGray));
             f.render_widget(help_widget, chunks[2]);
         })?;
 
         // Handle input events
         if event::poll(std::time::Duration::from_millis(100))? {
             if let Event::Key(key) = event::read()? {
+                if key.kind != event::KeyEventKind::Press {
+                    continue;
+                }
+
                 let filtered = app.filtered_commands();
                 match key.code {
                     KeyCode::Esc => {
-                        app.should_quit = true;
                         break;
                     }
                     KeyCode::Down => {
@@ -170,31 +212,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     KeyCode::Up => {
                         if !filtered.is_empty() {
-                            app.selected_index = (app.selected_index + filtered.len() - 1) % filtered.len();
+                            app.selected_index =
+                                (app.selected_index + filtered.len() - 1) % filtered.len();
                         }
                     }
                     KeyCode::Enter => {
-                        if let Some(&(_, cmd)) = filtered.get(app.selected_index) {
-                            app.executed_item = Some(cmd.clone());
-                            app.should_quit = true;
-                            break;
+                        if let Some(item) = filtered
+                            .get(app.selected_index)
+                            .map(|(_, command)| (**command).clone())
+                        {
+                            let name = item.name.clone();
+                            app.status_message = Some(match execute_item(&item) {
+                                Ok(()) => format!("Started: {name}"),
+                                Err(error) => format!("Could not start {name}: {error}"),
+                            });
                         }
                     }
                     KeyCode::Backspace => {
                         app.filter_text.pop();
                         app.selected_index = 0;
+                        app.status_message = None;
                     }
                     KeyCode::Char(c) => {
                         app.filter_text.push(c);
                         app.selected_index = 0;
+                        app.status_message = None;
                     }
                     _ => {}
                 }
             }
-        }
-
-        if app.should_quit {
-            break;
         }
     }
 
@@ -202,28 +248,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
-
-    // Execute selected command after exiting TUI
-    if let Some(item) = app.executed_item {
-        if item.r#type == "url" {
-            if let Some(target) = &item.target {
-                let _ = Command::new("rundll32.dll")
-                    .args(["url.dll,FileProtocolHandler", target])
-                    .spawn();
-            }
-        } else if item.r#type == "exec" {
-            if let Some(cmd_name) = &item.command {
-                let mut cmd = Command::new("cmd.exe");
-                cmd.arg("/c").arg("start").arg("cmd.exe").arg("/k").arg(cmd_name);
-                if let Some(args) = &item.args {
-                    for arg in args {
-                        cmd.arg(arg);
-                    }
-                }
-                let _ = cmd.spawn();
-            }
-        }
-    }
 
     Ok(())
 }
