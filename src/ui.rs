@@ -49,7 +49,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &App) {
 
     let help_text = app
         .status_message()
-        .unwrap_or("Type to filter | Up/Down: Navigate | Enter: Run | Esc: Quit");
+        .unwrap_or(
+            "Type to filter | Up/Down: Navigate | Enter: Run | Esc: Hide | Ctrl+Alt+Space: Toggle | Ctrl+Q: Exit",
+        );
     let help_widget = Paragraph::new(help_text).style(Style::default().fg(Color::DarkGray));
     frame.render_widget(help_widget, chunks[2]);
 }

@@ -1,5 +1,5 @@
 use crate::config::{load_from_environment, CommandItem, Config};
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 pub(crate) struct App {
     config: Config,
@@ -10,6 +10,7 @@ pub(crate) struct App {
 
 pub(crate) enum AppEvent {
     Continue,
+    Hide,
     Quit,
     Run(CommandItem),
 }
@@ -72,9 +73,15 @@ impl App {
         };
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyCode) -> AppEvent {
-        match key {
-            KeyCode::Esc => AppEvent::Quit,
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> AppEvent {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('q' | 'Q'))
+        {
+            return AppEvent::Quit;
+        }
+
+        match key.code {
+            KeyCode::Esc => AppEvent::Hide,
             KeyCode::Down => {
                 self.move_selection(true);
                 AppEvent::Continue
@@ -108,6 +115,10 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
 
     fn test_app() -> App {
         App {
@@ -145,37 +156,50 @@ mod tests {
     fn keyboard_events_filter_run_quit_and_handle_empty_results() {
         let mut app = test_app();
 
-        assert!(matches!(app.handle_key(KeyCode::Up), AppEvent::Continue));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Up)),
+            AppEvent::Continue
+        ));
         assert_eq!(app.selected_index, 1);
-        assert!(matches!(app.handle_key(KeyCode::Down), AppEvent::Continue));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Down)),
+            AppEvent::Continue
+        ));
         assert_eq!(app.selected_index, 0);
 
         assert!(matches!(
-            app.handle_key(KeyCode::Char('g')),
+            app.handle_key(key(KeyCode::Char('g'))),
             AppEvent::Continue
         ));
         assert!(matches!(
-            app.handle_key(KeyCode::Char('i')),
+            app.handle_key(key(KeyCode::Char('i'))),
             AppEvent::Continue
         ));
         assert_eq!(app.filter_text, "gi");
         assert_eq!(app.selected_index, 0);
         assert!(matches!(
-            app.handle_key(KeyCode::Enter),
+            app.handle_key(key(KeyCode::Enter)),
             AppEvent::Run(CommandItem { name, .. }) if name == "Git Status"
         ));
         assert!(matches!(
-            app.handle_key(KeyCode::Backspace),
+            app.handle_key(key(KeyCode::Backspace)),
             AppEvent::Continue
         ));
         assert_eq!(app.filter_text, "g");
         assert_eq!(app.selected_index, 0);
 
         assert!(matches!(
-            app.handle_key(KeyCode::Char('z')),
+            app.handle_key(key(KeyCode::Char('z'))),
             AppEvent::Continue
         ));
-        assert!(matches!(app.handle_key(KeyCode::Enter), AppEvent::Continue));
-        assert!(matches!(app.handle_key(KeyCode::Esc), AppEvent::Quit));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            AppEvent::Continue
+        ));
+        assert!(matches!(app.handle_key(key(KeyCode::Esc)), AppEvent::Hide));
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            AppEvent::Quit
+        ));
     }
 }

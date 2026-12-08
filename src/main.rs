@@ -1,11 +1,12 @@
 mod action;
 mod app;
 mod config;
+mod platform;
 mod ui;
 
 use app::{App, AppEvent};
+use crossterm::event::{self, Event};
 use crossterm::{
-    event::{self, Event},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -16,6 +17,13 @@ use std::{
 };
 
 type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
+
+fn discard_pending_input() -> io::Result<()> {
+    while event::poll(Duration::ZERO)? {
+        event::read()?;
+    }
+    Ok(())
+}
 
 struct TerminalSession {
     terminal: TuiTerminal,
@@ -84,31 +92,73 @@ impl Drop for TerminalSession {
     }
 }
 
-fn run_tui(terminal: &mut TuiTerminal, app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
-    while event::poll(Duration::ZERO)? {
-        event::read()?;
-    }
+fn run_tui(
+    terminal: &mut TuiTerminal,
+    app: &mut App,
+    resident: &platform::ResidentSession,
+) -> Result<(), Box<dyn std::error::Error>> {
+    discard_pending_input()?;
+
+    let mut visible = true;
+    terminal.draw(|frame| ui::draw(frame, app))?;
+    resident.show();
 
     loop {
-        terminal.draw(|frame| ui::draw(frame, app))?;
+        if resident.close_requested() {
+            return Ok(());
+        }
 
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != event::KeyEventKind::Press {
-                    continue;
-                }
+        if visible {
+            terminal.draw(|frame| ui::draw(frame, app))?;
 
-                match app.handle_key(key.code) {
-                    AppEvent::Quit => return Ok(()),
-                    AppEvent::Run(item) => {
-                        let name = item.name.clone();
-                        let message = match action::execute(&item) {
-                            Ok(()) => format!("Started: {name}"),
-                            Err(error) => format!("Could not start {name}: {error}"),
-                        };
-                        app.set_status_message(message);
+            if event::poll(Duration::from_millis(100))? {
+                if let Event::Key(key) = event::read()? {
+                    if key.kind == event::KeyEventKind::Press {
+                        match app.handle_key(key) {
+                            AppEvent::Hide => {
+                                discard_pending_input()?;
+                                resident.hide();
+                                visible = false;
+                            }
+                            AppEvent::Quit => return Ok(()),
+                            AppEvent::Run(item) => {
+                                let name = item.name.clone();
+                                let message = match action::execute(&item) {
+                                    Ok(()) => format!("Started: {name}"),
+                                    Err(error) => format!("Could not start {name}: {error}"),
+                                };
+                                app.set_status_message(message);
+                            }
+                            AppEvent::Continue => {}
+                        }
                     }
-                    AppEvent::Continue => {}
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        while let Some(event) = resident.try_recv() {
+            match event {
+                platform::VisibilityEvent::Show => {
+                    if !visible {
+                        discard_pending_input()?;
+                    }
+                    resident.show();
+                    visible = true;
+                }
+                platform::VisibilityEvent::Toggle => {
+                    if visible {
+                        visible = resident.toggle();
+                    } else {
+                        discard_pending_input()?;
+                        visible = resident.toggle();
+                    }
+                }
+                platform::VisibilityEvent::HotkeyUnavailable(error) => {
+                    app.set_status_message(format!(
+                        "Ctrl+Alt+Space unavailable: {error}. Launch shunskay again to show it."
+                    ));
                 }
             }
         }
@@ -116,12 +166,20 @@ fn run_tui(terminal: &mut TuiTerminal, app: &mut App) -> Result<(), Box<dyn std:
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if !std::env::args().any(|argument| argument == "--resident") {
+        platform::launch()?;
+        return Ok(());
+    }
+
+    let Some(resident) = platform::ResidentSession::start()? else {
+        return Ok(());
+    };
     let mut app = App::new();
     let mut session = TerminalSession::new()?;
-    let run_result = run_tui(session.terminal_mut(), &mut app);
+    let run_result = run_tui(session.terminal_mut(), &mut app, &resident);
     let restore_result = session.restore();
 
-    match (run_result, restore_result) {
+    let outcome = match (run_result, restore_result) {
         (Err(run_error), Err(restore_error)) => Err(io::Error::new(
             io::ErrorKind::Other,
             format!("{run_error}; terminal restoration also failed: {restore_error}"),
@@ -130,5 +188,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Err(run_error), _) => Err(run_error),
         (Ok(()), Err(restore_error)) => Err(restore_error.into()),
         (Ok(()), Ok(())) => Ok(()),
+    };
+
+    if resident.close_requested() {
+        let close_result = resident.acknowledge_close();
+        return match (outcome, close_result) {
+            (Err(run_error), Err(close_error)) => Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("{run_error}; console close acknowledgment failed: {close_error}"),
+            )
+            .into()),
+            (Err(run_error), _) => Err(run_error),
+            (Ok(()), Err(close_error)) => Err(close_error.into()),
+            (Ok(()), Ok(())) => Ok(()),
+        };
     }
+
+    outcome
 }
