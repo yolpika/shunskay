@@ -16,15 +16,13 @@ pub(crate) enum AppEvent {
 }
 
 impl App {
-    pub(crate) fn new() -> Self {
-        let loaded = load_from_environment();
-
-        Self {
-            config: loaded.config,
+    pub(crate) fn new() -> Result<Self, String> {
+        Ok(Self {
+            config: load_from_environment()?,
             filter_text: String::new(),
             selected_index: 0,
-            status_message: loaded.status_message,
-        }
+            status_message: None,
+        })
     }
 
     pub(crate) fn filtered_commands(&self) -> Vec<&CommandItem> {
@@ -115,6 +113,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Action;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -122,7 +121,23 @@ mod tests {
 
     fn test_app() -> App {
         App {
-            config: Config::default_config(),
+            config: Config {
+                commands: vec![
+                    CommandItem {
+                        name: "Open Google".to_string(),
+                        action: Action::Url {
+                            target: "https://www.google.com".to_string(),
+                        },
+                    },
+                    CommandItem {
+                        name: "Git Status".to_string(),
+                        action: Action::Shell {
+                            command: "git".to_string(),
+                            args: vec!["status".to_string()],
+                        },
+                    },
+                ],
+            },
             filter_text: String::new(),
             selected_index: 0,
             status_message: None,

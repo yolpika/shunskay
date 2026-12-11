@@ -24,11 +24,13 @@ pub(crate) struct Config {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawConfig {
     commands: Vec<Value>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawCommand {
     name: String,
     #[serde(rename = "type")]
@@ -38,108 +40,70 @@ struct RawCommand {
     args: Option<Vec<String>>,
 }
 
-pub(crate) struct ConfigLoad {
-    pub(crate) config: Config,
-    pub(crate) status_message: Option<String>,
-}
-
-impl Config {
-    pub(crate) fn default_config() -> Self {
-        Self {
-            commands: vec![
-                CommandItem {
-                    name: String::from("Open Google"),
-                    action: Action::Url {
-                        target: String::from("https://www.google.com"),
-                    },
-                },
-                CommandItem {
-                    name: String::from("Git Status"),
-                    action: Action::Shell {
-                        command: String::from("git"),
-                        args: vec![String::from("status")],
-                    },
-                },
-            ],
-        }
-    }
-}
-
-fn status_message(warnings: &[String]) -> Option<String> {
-    let first = warnings.first()?;
-    let remaining = warnings.len() - 1;
-    let suffix = if remaining == 0 {
-        String::new()
-    } else {
-        format!(" (+{remaining} more)")
-    };
-    Some(format!("Config warning: {first}{suffix}"))
-}
-
-fn parse_config(content: &str) -> Result<(Config, Vec<String>), String> {
+fn parse_config(content: &str) -> Result<Config, String> {
     let raw_config: RawConfig =
         serde_json::from_str(content).map_err(|error| format!("invalid JSON: {error}"))?;
     let mut commands = Vec::new();
-    let mut warnings = Vec::new();
 
     for (index, value) in raw_config.commands.into_iter().enumerate() {
-        let command = match serde_json::from_value::<RawCommand>(value) {
-            Ok(command) => command,
-            Err(error) => {
-                warnings.push(format!("command {} skipped: {error}", index + 1));
-                continue;
-            }
-        };
+        let command = serde_json::from_value::<RawCommand>(value)
+            .map_err(|error| format!("command {} is invalid: {error}", index + 1))?;
 
         let name = command.name.trim();
         if name.is_empty() {
-            warnings.push(format!("command {} skipped: name is empty", index + 1));
-            continue;
+            return Err(format!("command {} has an empty name", index + 1));
         }
 
         let action = match command.action_type.as_str() {
-            "url" => match command.target.filter(|target| !target.trim().is_empty()) {
-                Some(target) => Action::Url { target },
-                None => {
-                    warnings.push(format!(
-                        "command {} skipped: URL action requires a target",
+            "url" => {
+                if command.command.is_some() || command.args.is_some() {
+                    return Err(format!(
+                        "command {} has fields not allowed for type 'url'",
                         index + 1
                     ));
-                    continue;
                 }
-            },
-            "exec" => match command.command.filter(|value| !value.trim().is_empty()) {
-                Some(command_name) => Action::Exec {
-                    command: command_name,
-                    args: command.args.unwrap_or_default(),
-                },
-                None => {
-                    warnings.push(format!(
-                        "command {} skipped: exec action requires a command",
-                        index + 1
+                let target = command
+                    .target
+                    .filter(|target| !target.trim().is_empty())
+                    .ok_or_else(|| format!("command {} requires a non-empty target", index + 1))?;
+                Action::Url { target }
+            }
+            "exec" | "shell" => {
+                if command.target.is_some() {
+                    return Err(format!(
+                        "command {} has a target field not allowed for type '{}'",
+                        index + 1,
+                        command.action_type
                     ));
-                    continue;
                 }
-            },
-            "shell" => match command.command.filter(|value| !value.trim().is_empty()) {
-                Some(command_name) => Action::Shell {
-                    command: command_name,
-                    args: command.args.unwrap_or_default(),
-                },
-                None => {
-                    warnings.push(format!(
-                        "command {} skipped: shell action requires a command",
-                        index + 1
-                    ));
-                    continue;
+                let command_name = command
+                    .command
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "command {} of type '{}' requires a non-empty command",
+                            index + 1,
+                            command.action_type
+                        )
+                    })?;
+                let args = command.args.unwrap_or_default();
+                if command.action_type == "exec" {
+                    Action::Exec {
+                        command: command_name,
+                        args,
+                    }
+                } else {
+                    Action::Shell {
+                        command: command_name,
+                        args,
+                    }
                 }
-            },
+            }
             action_type => {
-                warnings.push(format!(
-                    "command {} skipped: unsupported type '{action_type}'",
+                return Err(format!(
+                    "command {} has unsupported type '{action_type}'",
                     index + 1
-                ));
-                continue;
+                ))
             }
         };
 
@@ -150,15 +114,10 @@ fn parse_config(content: &str) -> Result<(Config, Vec<String>), String> {
     }
 
     if commands.is_empty() {
-        let reason = if warnings.is_empty() {
-            "configuration contains no commands".to_string()
-        } else {
-            format!("no valid commands ({})", warnings.join("; "))
-        };
-        return Err(reason);
+        return Err("configuration contains no commands".to_string());
     }
 
-    Ok((Config { commands }, warnings))
+    Ok(Config { commands })
 }
 
 fn config_candidates(
@@ -184,32 +143,35 @@ fn config_candidates(
     candidates
 }
 
-fn load_config(paths: impl IntoIterator<Item = PathBuf>) -> (Config, Vec<String>) {
-    let mut warnings = Vec::new();
-
-    for path in paths {
-        let content = match fs::read_to_string(&path) {
+fn load_config(paths: impl IntoIterator<Item = PathBuf>) -> Result<Config, String> {
+    let paths = paths.into_iter().collect::<Vec<_>>();
+    for path in &paths {
+        let content = match fs::read_to_string(path) {
             Ok(content) => content,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
-                warnings.push(format!("{} could not be read: {error}", path.display()));
-                continue;
+                return Err(format!("could not read {}: {error}", path.display()));
             }
         };
 
-        match parse_config(&content) {
-            Ok((config, mut parse_warnings)) => {
-                warnings.append(&mut parse_warnings);
-                return (config, warnings);
-            }
-            Err(error) => warnings.push(format!("{}: {error}", path.display())),
-        }
+        return parse_config(&content).map_err(|error| format!("{}: {error}", path.display()));
     }
 
-    (Config::default_config(), warnings)
+    if paths.is_empty() {
+        return Err("could not determine where to look for config.json".to_string());
+    }
+
+    Err(format!(
+        "config.json not found; searched: {}",
+        paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
-pub(crate) fn load_from_environment() -> ConfigLoad {
+pub(crate) fn load_from_environment() -> Result<Config, String> {
     let executable = env::current_exe().ok();
     let current_dir = env::current_dir().ok();
     let home_dir = env::var_os("USERPROFILE")
@@ -220,13 +182,7 @@ pub(crate) fn load_from_environment() -> ConfigLoad {
         current_dir.as_deref(),
         home_dir.as_deref(),
     );
-    let (config, warnings) = load_config(candidates);
-    let status_message = status_message(&warnings);
-
-    ConfigLoad {
-        config,
-        status_message,
-    }
+    load_config(candidates)
 }
 
 #[cfg(test)]
@@ -292,20 +248,17 @@ mod tests {
     }
 
     #[test]
-    fn config_parser_skips_invalid_entries_and_defaults_action_args() {
+    fn config_parser_parses_all_actions_and_defaults_action_args() {
         let content = r#"
         {
             "commands": [
                 {"name":"Site","type":"url","target":"https://example.com"},
                 {"name":"Notepad","type":"exec","command":"notepad"},
-                {"name":"Git","type":"shell","command":"git"},
-                {"name":"Bad type","type":"other"},
-                {"name":"Missing URL","type":"url"},
-                {"type":"exec","command":"git"}
+                {"name":"Git","type":"shell","command":"git"}
             ]
         }"#;
 
-        let (config, warnings) = parse_config(content).unwrap();
+        let config = parse_config(content).unwrap();
         assert_eq!(config.commands.len(), 3);
         assert_eq!(
             config.commands[1].action,
@@ -321,11 +274,10 @@ mod tests {
                 args: Vec::new(),
             }
         );
-        assert_eq!(warnings.len(), 3);
     }
 
     #[test]
-    fn malformed_preferred_config_falls_through_to_next_path() {
+    fn invalid_preferred_config_is_reported_instead_of_falling_through() {
         let root = TestDirectory::new();
         let exe_dir = root.0.join("exe");
         let current_dir = root.0.join("work");
@@ -343,25 +295,47 @@ mod tests {
 
         let executable = exe_dir.join("shunskay.exe");
         let paths = config_candidates(Some(&executable), Some(&current_dir), Some(&home_dir));
-        let (config, warnings) = load_config(paths);
+        let error = load_config(paths).unwrap_err();
 
-        assert_eq!(config.commands[0].name, "Working directory");
-        assert_eq!(warnings.len(), 1);
-        assert!(status_message(&warnings).unwrap().contains("invalid JSON"));
+        assert!(error.contains(&exe_dir.join("config.json").display().to_string()));
+        assert!(error.contains("invalid JSON"));
     }
 
     #[test]
-    fn missing_or_invalid_configs_fall_back_to_defaults() {
+    fn missing_config_is_reported_without_internal_defaults() {
         let root = TestDirectory::new();
-        let invalid_path = root.0.join("config.json");
-        fs::write(&invalid_path, r#"{"commands":[]}"#).unwrap();
 
-        let (config, warnings) = load_config([invalid_path]);
-        assert_eq!(config.commands.len(), 2);
-        assert!(status_message(&warnings).is_some());
+        let error = load_config([root.0.join("missing.json")]).unwrap_err();
+        assert!(error.contains("config.json not found"));
+    }
 
-        let (config, warnings) = load_config([root.0.join("missing.json")]);
-        assert_eq!(config.commands.len(), 2);
-        assert!(warnings.is_empty());
+    #[test]
+    fn invalid_command_schema_reports_the_command_and_cause() {
+        let content = r#"{"commands":[{"name":"Open Google","type":"url"}]}"#;
+
+        let error = parse_config(content).unwrap_err();
+        assert!(error.contains("command 1"));
+        assert!(error.contains("target"));
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let content = r#"{"commands":[],"unexpected":true}"#;
+
+        let error = parse_config(content).unwrap_err();
+        assert!(error.contains("unknown field"));
+    }
+
+    #[test]
+    fn unsupported_action_types_and_empty_command_lists_are_rejected() {
+        let unsupported = r#"{"commands":[{"name":"Bad","type":"other"}]}"#;
+        let error = parse_config(unsupported).unwrap_err();
+        assert!(error.contains("command 1"));
+        assert!(error.contains("unsupported type 'other'"));
+
+        let empty = r#"{"commands":[]}"#;
+        assert!(parse_config(empty)
+            .unwrap_err()
+            .contains("configuration contains no commands"));
     }
 }

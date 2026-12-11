@@ -167,14 +167,16 @@ fn run_tui(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !std::env::args().any(|argument| argument == "--resident") {
+        config::load_from_environment()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         platform::launch()?;
         return Ok(());
     }
 
+    let mut app = App::new().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let Some(resident) = platform::ResidentSession::start()? else {
         return Ok(());
     };
-    let mut app = App::new();
     let mut session = TerminalSession::new()?;
     let run_result = run_tui(session.terminal_mut(), &mut app, &resident);
     let restore_result = session.restore();
