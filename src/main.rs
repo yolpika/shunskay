@@ -121,9 +121,12 @@ fn run_tui(
                                 visible = false;
                             }
                             AppEvent::Quit => return Ok(()),
-                            AppEvent::Run(item) => {
+                            AppEvent::InvalidInvocation(error) => {
+                                app.set_status_message(error);
+                            }
+                            AppEvent::Run(item, parameters) => {
                                 let name = item.name.clone();
-                                let message = match action::execute(&item) {
+                                let message = match action::execute(&item, &parameters) {
                                     Ok(()) => format!("Started: {name}"),
                                     Err(error) => format!("Could not start {name}: {error}"),
                                 };

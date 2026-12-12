@@ -1,5 +1,6 @@
 use crate::config::{load_from_environment, CommandItem, Config};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::HashMap;
 
 pub(crate) struct App {
     config: Config,
@@ -12,7 +13,8 @@ pub(crate) enum AppEvent {
     Continue,
     Hide,
     Quit,
-    Run(CommandItem),
+    InvalidInvocation(String),
+    Run(CommandItem, HashMap<String, String>),
 }
 
 impl App {
@@ -26,7 +28,7 @@ impl App {
     }
 
     pub(crate) fn filtered_commands(&self) -> Vec<&CommandItem> {
-        let query = self.filter_text.to_lowercase();
+        let query = command_query(&self.filter_text).to_lowercase();
         self.config
             .commands
             .iter()
@@ -88,11 +90,22 @@ impl App {
                 self.move_selection(false);
                 AppEvent::Continue
             }
-            KeyCode::Enter => self
-                .filtered_commands()
-                .get(self.selected_index)
-                .map(|command| AppEvent::Run((*command).clone()))
-                .unwrap_or(AppEvent::Continue),
+            KeyCode::Enter => {
+                let (query, parameter_text) = invocation_parts(&self.filter_text);
+                let parameters = match parse_parameters(parameter_text) {
+                    Ok(parameters) => parameters,
+                    Err(error) => return AppEvent::InvalidInvocation(error),
+                };
+                if !parameters.is_empty() && query.trim().is_empty() {
+                    return AppEvent::InvalidInvocation(
+                        "enter a command name before its parameters".to_string(),
+                    );
+                }
+                self.filtered_commands()
+                    .get(self.selected_index)
+                    .map(|command| AppEvent::Run((*command).clone(), parameters))
+                    .unwrap_or(AppEvent::Continue)
+            }
             KeyCode::Backspace => {
                 self.filter_text.pop();
                 self.selected_index = 0;
@@ -108,6 +121,88 @@ impl App {
             _ => AppEvent::Continue,
         }
     }
+}
+
+fn command_query(input: &str) -> &str {
+    invocation_parts(input).0
+}
+
+fn invocation_parts(input: &str) -> (&str, &str) {
+    let separator = if input.starts_with("--") {
+        Some(0)
+    } else {
+        input.find(" --").map(|index| index + 1)
+    };
+
+    match separator {
+        Some(index) => (input[..index].trim_end(), &input[index..]),
+        None => (input, ""),
+    }
+}
+
+fn parse_parameters(input: &str) -> Result<HashMap<String, String>, String> {
+    let mut parameters = HashMap::new();
+    for argument in parameter_tokens(input)? {
+        let Some(argument) = argument.strip_prefix("--") else {
+            return Err(format!("expected --name=value, got '{argument}'"));
+        };
+        let Some((name, value)) = argument.split_once('=') else {
+            return Err(format!("expected --name=value, got '--{argument}'"));
+        };
+        if !valid_parameter_name(name) {
+            return Err(format!("invalid parameter name '{name}'"));
+        }
+        if value.is_empty() {
+            return Err(format!("parameter '{name}' has an empty value"));
+        }
+        if parameters
+            .insert(name.to_string(), value.to_string())
+            .is_some()
+        {
+            return Err(format!("parameter '{name}' was specified more than once"));
+        }
+    }
+    Ok(parameters)
+}
+
+fn parameter_tokens(input: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut in_quotes = false;
+    let mut token_started = false;
+
+    for character in input.chars() {
+        match character {
+            '"' => {
+                in_quotes = !in_quotes;
+                token_started = true;
+            }
+            character if character.is_whitespace() && !in_quotes => {
+                if token_started {
+                    tokens.push(std::mem::take(&mut token));
+                    token_started = false;
+                }
+            }
+            character => {
+                token.push(character);
+                token_started = true;
+            }
+        }
+    }
+
+    if in_quotes {
+        return Err("parameter value has an unclosed quote".to_string());
+    }
+    if token_started {
+        tokens.push(token);
+    }
+    Ok(tokens)
+}
+
+fn valid_parameter_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    matches!(characters.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
+        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
 #[cfg(test)]
@@ -194,7 +289,7 @@ mod tests {
         assert_eq!(app.selected_index, 0);
         assert!(matches!(
             app.handle_key(key(KeyCode::Enter)),
-            AppEvent::Run(CommandItem { name, .. }) if name == "Git Status"
+            AppEvent::Run(CommandItem { name, .. }, _) if name == "Git Status"
         ));
         assert!(matches!(
             app.handle_key(key(KeyCode::Backspace)),
@@ -216,5 +311,42 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
             AppEvent::Quit
         ));
+    }
+
+    #[test]
+    fn invocation_parameters_do_not_affect_command_filtering() {
+        let mut app = test_app();
+        app.filter_text = "Open Google --pid=page1".to_string();
+
+        assert_eq!(app.filtered_commands()[0].name, "Open Google");
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            AppEvent::Run(_, parameters) if parameters.get("pid").map(String::as_str) == Some("page1")
+        ));
+    }
+
+    #[test]
+    fn invocation_rejects_malformed_and_duplicate_parameters() {
+        assert!(parse_parameters("--pid")
+            .unwrap_err()
+            .contains("--name=value"));
+        assert!(parse_parameters("--pid=one --pid=two")
+            .unwrap_err()
+            .contains("more than once"));
+        assert!(parse_parameters("--pid=")
+            .unwrap_err()
+            .contains("empty value"));
+    }
+
+    #[test]
+    fn invocation_supports_quoted_values_with_spaces() {
+        let parameters = parse_parameters(r#"--query="rust programming""#).unwrap();
+        assert_eq!(
+            parameters.get("query").map(String::as_str),
+            Some("rust programming")
+        );
+        assert!(parse_parameters(r#"--query="unfinished"#)
+            .unwrap_err()
+            .contains("unclosed quote"));
     }
 }

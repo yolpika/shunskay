@@ -1,5 +1,8 @@
 use crate::config::{Action, CommandItem};
-use std::process::Command;
+use std::{
+    collections::{BTreeSet, HashMap},
+    process::Command,
+};
 
 #[cfg(windows)]
 fn exec_program(command: &str) -> String {
@@ -81,9 +84,15 @@ fn command_spec(action: &Action) -> Option<CommandSpec> {
     }
 }
 
-pub(crate) fn execute(item: &CommandItem) -> Result<(), String> {
+pub(crate) fn execute(
+    item: &CommandItem,
+    parameters: &HashMap<String, String>,
+) -> Result<(), String> {
     if let Action::Url { target } = &item.action {
-        return open_url(target);
+        return open_url(&substitute_url(target, parameters)?);
+    }
+    if !parameters.is_empty() {
+        return Err("parameters are currently supported only for URL actions".to_string());
     }
 
     let Some(spec) = command_spec(&item.action) else {
@@ -94,6 +103,63 @@ pub(crate) fn execute(item: &CommandItem) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+fn substitute_url(target: &str, parameters: &HashMap<String, String>) -> Result<String, String> {
+    let mut result = String::new();
+    let mut remainder = target;
+    let mut used_parameters = BTreeSet::new();
+
+    while let Some(index) = remainder.find(['{', '}']) {
+        result.push_str(&remainder[..index]);
+        if remainder.as_bytes()[index] == b'}' {
+            return Err("URL template contains an unmatched '}'".to_string());
+        }
+
+        let placeholder_start = index + 1;
+        let Some(relative_end) = remainder[placeholder_start..].find('}') else {
+            return Err("URL template contains an unclosed placeholder".to_string());
+        };
+        let placeholder_end = placeholder_start + relative_end;
+        let name = &remainder[placeholder_start..placeholder_end];
+        if name.contains('{') || !valid_parameter_name(name) {
+            return Err(format!("URL template has invalid placeholder '{{{name}}}'"));
+        }
+        let Some(value) = parameters.get(name) else {
+            return Err(format!("missing required parameter '{name}'"));
+        };
+        result.push_str(&encode_url_component(value));
+        used_parameters.insert(name);
+        remainder = &remainder[placeholder_end + 1..];
+    }
+    result.push_str(remainder);
+
+    if let Some(name) = parameters
+        .keys()
+        .find(|name| !used_parameters.contains(name.as_str()))
+    {
+        return Err(format!("unknown parameter '{name}' for this URL"));
+    }
+
+    Ok(result)
+}
+
+fn valid_parameter_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    matches!(characters.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
+        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn encode_url_component(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 #[cfg(test)]
@@ -137,5 +203,45 @@ mod tests {
         assert_eq!(exec_program("notepad"), "notepad.exe");
         #[cfg(not(windows))]
         assert_eq!(exec_program("notepad"), "notepad");
+    }
+
+    #[test]
+    fn url_placeholders_are_substituted_and_component_encoded() {
+        let parameters = HashMap::from([
+            ("workId".to_string(), "16818093077558822670".to_string()),
+            ("episodeId".to_string(), "11054822668753412302".to_string()),
+            ("paragraph".to_string(), "222".to_string()),
+        ]);
+        assert_eq!(
+            substitute_url(
+                "https://example.com/works/{workId}/episodes/{episodeId}#p{paragraph}",
+                &parameters
+            )
+            .unwrap(),
+            "https://example.com/works/16818093077558822670/episodes/11054822668753412302#p222"
+        );
+
+        let encoded = encode_url_component("a/b & c#日");
+        assert_eq!(encoded, "a%2Fb%20%26%20c%23%E6%97%A5");
+    }
+
+    #[test]
+    fn url_placeholders_require_all_and_only_declared_parameters() {
+        let missing = substitute_url("https://example.com/{pid}", &HashMap::new()).unwrap_err();
+        assert!(missing.contains("missing required parameter 'pid'"));
+
+        let unknown = substitute_url(
+            "https://example.com/{pid}",
+            &HashMap::from([
+                ("pid".to_string(), "1".to_string()),
+                ("other".to_string(), "2".to_string()),
+            ]),
+        )
+        .unwrap_err();
+        assert!(unknown.contains("unknown parameter 'other'"));
+
+        assert!(substitute_url("https://example.com/{pid", &HashMap::new())
+            .unwrap_err()
+            .contains("unclosed placeholder"));
     }
 }

@@ -14,8 +14,11 @@
   * `Esc` キーによるキャンセル終了
 * **アクション実行エンジン**:
   * `type: "url"`: Windows標準のデフォルトブラウザで指定URLを開く（Windows Shellの `ShellExecuteW` 経由）。
+    * target内の `{name}` はURLパラメータで置換できる。検索欄に `コマンド名 --name=value` と入力してEnterを押す。空白を含む値は `--query="rust programming"` のように引用符で囲む。値はURLコンポーネントとしてパーセントエンコードし、未指定・未使用の名前はエラーにする。
+    * 例: `https://kakuyomu.jp/works/{workId}/episodes/{episodeId}#p{paragraph}` に対し、`Open kakuyomu --workId=16818093077558822670 --episodeId=11054822668753412302 --paragraph=222` と入力する。
   * `type: "exec"`: 指定プログラムを直接起動し、新しいコマンドプロンプトは開かない。Windowsで実行ファイルの拡張子を省略した場合は `.exe` を補う。GUIアプリなどに使う。
   * `type: "shell"`: 新しいコマンドプロンプトウィンドウで指定コマンドと引数を実行し、ウィンドウを開いたままにする（`cmd.exe /c start cmd.exe /k`）。CLIコマンドやバッチファイルに使う。
+* **パラメータ付き起動**: URLアクションのみ対応。exec引数へのパラメータ展開と、cmd.exeの安全なエスケープ仕様を定めたshellパラメータ対応は今後の検討事項。
 
 ### UI/UX要件
 * **TUI（Terminal User Interface）ベース**: `ratatui` と `crossterm` を採用し、ターミナル上で完結するシンプルで視認性の高い3ペイン構成（検索ボックス・コマンドリスト・操作ガイドフッター）とすること。
@@ -32,6 +35,7 @@
 ## 4. 未決の事項 (Open Issues / Future Backlog)
 * **グローバル呼び出しの仕組み**: OSのどこからでもショートカットキー（例: `Alt + Space` など）一発でターミナルごと `shunskay` を立ち上げる運用方法の決定（Windowsのショートカットプロパティ設定、AutoHotkey、またはWindows Terminalのプロファイル連携など）。
 * **検索アルゴリズムの改善**: 現在の単純な部分一致検索から、あいまい検索（Fuzzy Search）へのアップグレード要否。
+* **パラメータ付きアクションの拡張**: execの`args`へのパラメータ展開。shellアクションへの展開はcmd.exeのエスケープ・引用規則を定めてから検討する。
 * **コードのモジュール分割**: 機能追加に伴い、`src/main.rs` から設定読み込み・UI描画・コマンド実行ロジックを別ファイルへ分離するリファクタリング。
 
 ## 5. 開発計画 (Development Plan)
