@@ -54,19 +54,28 @@ fn open_url(_target: &str) -> Result<(), String> {
     Err("opening URLs is only supported on Windows".to_string())
 }
 
+#[derive(Debug)]
 struct CommandSpec {
     program: String,
     args: Vec<String>,
 }
 
-fn command_spec(action: &Action) -> Option<CommandSpec> {
+fn command_spec(
+    action: &Action,
+    parameters: &HashMap<String, String>,
+) -> Result<Option<CommandSpec>, String> {
     match action {
-        Action::Url { .. } => None,
-        Action::Exec { command, args } => Some(CommandSpec {
+        Action::Url { .. } => Ok(None),
+        Action::Exec { command, args } => Ok(Some(CommandSpec {
             program: exec_program(command),
-            args: args.clone(),
-        }),
+            args: substitute_exec_args(args, parameters)?,
+        })),
         Action::Shell { command, args } => {
+            if !parameters.is_empty() {
+                return Err(
+                    "parameters are currently supported only for URL and exec actions".to_string(),
+                );
+            }
             let mut command_args = vec![
                 String::from("/c"),
                 String::from("start"),
@@ -76,10 +85,10 @@ fn command_spec(action: &Action) -> Option<CommandSpec> {
                 command.clone(),
             ];
             command_args.extend(args.iter().cloned());
-            Some(CommandSpec {
+            Ok(Some(CommandSpec {
                 program: String::from("cmd.exe"),
                 args: command_args,
-            })
+            }))
         }
     }
 }
@@ -91,11 +100,8 @@ pub(crate) fn execute(
     if let Action::Url { target } = &item.action {
         return open_url(&substitute_url(target, parameters)?);
     }
-    if !parameters.is_empty() {
-        return Err("parameters are currently supported only for URL actions".to_string());
-    }
 
-    let Some(spec) = command_spec(&item.action) else {
+    let Some(spec) = command_spec(&item.action, parameters)? else {
         return Err("no process is configured for this action".to_string());
     };
     Command::new(spec.program)
@@ -106,42 +112,89 @@ pub(crate) fn execute(
 }
 
 fn substitute_url(target: &str, parameters: &HashMap<String, String>) -> Result<String, String> {
-    let mut result = String::new();
-    let mut remainder = target;
     let mut used_parameters = BTreeSet::new();
+    let result = substitute_template(
+        target,
+        parameters,
+        &mut used_parameters,
+        "URL template",
+        encode_url_component,
+    )?;
+    reject_unused_parameters(parameters, &used_parameters, "URL")?;
+    Ok(result)
+}
 
+fn substitute_exec_args(
+    args: &[String],
+    parameters: &HashMap<String, String>,
+) -> Result<Vec<String>, String> {
+    let mut used_parameters = BTreeSet::new();
+    let substituted_args = args
+        .iter()
+        .map(|argument| {
+            substitute_template(
+                argument,
+                parameters,
+                &mut used_parameters,
+                "exec argument template",
+                |value| value.to_string(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    reject_unused_parameters(parameters, &used_parameters, "exec action")?;
+    Ok(substituted_args)
+}
+
+fn substitute_template(
+    template: &str,
+    parameters: &HashMap<String, String>,
+    used_parameters: &mut BTreeSet<String>,
+    template_kind: &str,
+    transform_value: fn(&str) -> String,
+) -> Result<String, String> {
+    let mut result = String::new();
+    let mut remainder = template;
     while let Some(index) = remainder.find(['{', '}']) {
         result.push_str(&remainder[..index]);
         if remainder.as_bytes()[index] == b'}' {
-            return Err("URL template contains an unmatched '}'".to_string());
+            return Err(format!("{template_kind} contains an unmatched '}}'"));
         }
 
         let placeholder_start = index + 1;
         let Some(relative_end) = remainder[placeholder_start..].find('}') else {
-            return Err("URL template contains an unclosed placeholder".to_string());
+            return Err(format!("{template_kind} contains an unclosed placeholder"));
         };
         let placeholder_end = placeholder_start + relative_end;
         let name = &remainder[placeholder_start..placeholder_end];
         if name.contains('{') || !valid_parameter_name(name) {
-            return Err(format!("URL template has invalid placeholder '{{{name}}}'"));
+            return Err(format!(
+                "{template_kind} has invalid placeholder '{{{name}}}'"
+            ));
         }
         let Some(value) = parameters.get(name) else {
             return Err(format!("missing required parameter '{name}'"));
         };
-        result.push_str(&encode_url_component(value));
-        used_parameters.insert(name);
+        result.push_str(&transform_value(value));
+        used_parameters.insert(name.to_string());
         remainder = &remainder[placeholder_end + 1..];
     }
     result.push_str(remainder);
 
+    Ok(result)
+}
+
+fn reject_unused_parameters(
+    parameters: &HashMap<String, String>,
+    used_parameters: &BTreeSet<String>,
+    action_kind: &str,
+) -> Result<(), String> {
     if let Some(name) = parameters
         .keys()
         .find(|name| !used_parameters.contains(name.as_str()))
     {
-        return Err(format!("unknown parameter '{name}' for this URL"));
+        return Err(format!("unknown parameter '{name}' for this {action_kind}"));
     }
-
-    Ok(result)
+    Ok(())
 }
 
 fn valid_parameter_name(name: &str) -> bool {
@@ -168,10 +221,14 @@ mod tests {
 
     #[test]
     fn exec_and_shell_actions_build_distinct_process_specs() {
-        let direct = command_spec(&Action::Exec {
-            command: String::from(r"C:\Program Files\Editor\editor"),
-            args: vec![String::from("project folder")],
-        })
+        let direct = command_spec(
+            &Action::Exec {
+                command: String::from(r"C:\Program Files\Editor\editor"),
+                args: vec![String::from("project folder")],
+            },
+            &HashMap::new(),
+        )
+        .unwrap()
         .unwrap();
         #[cfg(windows)]
         assert_eq!(direct.program, r"C:\Program Files\Editor\editor.exe");
@@ -179,10 +236,14 @@ mod tests {
         assert_eq!(direct.program, r"C:\Program Files\Editor\editor");
         assert_eq!(direct.args, vec!["project folder"]);
 
-        let shell = command_spec(&Action::Shell {
-            command: String::from("git"),
-            args: vec![String::from("status")],
-        })
+        let shell = command_spec(
+            &Action::Shell {
+                command: String::from("git"),
+                args: vec![String::from("status")],
+            },
+            &HashMap::new(),
+        )
+        .unwrap()
         .unwrap();
         assert_eq!(shell.program, "cmd.exe");
         assert_eq!(
@@ -190,10 +251,86 @@ mod tests {
             vec!["/c", "start", "", "cmd.exe", "/k", "git", "status"]
         );
 
-        let url = command_spec(&Action::Url {
-            target: String::from("https://example.com"),
-        });
+        let url = command_spec(
+            &Action::Url {
+                target: String::from("https://example.com"),
+            },
+            &HashMap::new(),
+        )
+        .unwrap();
         assert!(url.is_none());
+    }
+
+    #[test]
+    fn exec_placeholders_preserve_argument_boundaries_and_raw_values() {
+        let parameters = HashMap::from([
+            (
+                "path".to_string(),
+                r"C:\My Data\folder & 100%\input.csv".to_string(),
+            ),
+            ("label".to_string(), "a value with spaces".to_string()),
+        ]);
+        assert_eq!(
+            command_spec(
+                &Action::Exec {
+                    command: "python".to_string(),
+                    args: vec![
+                        "--input".to_string(),
+                        "{path}".to_string(),
+                        "--label={label}".to_string(),
+                    ],
+                },
+                &parameters,
+            )
+            .unwrap()
+            .unwrap()
+            .args,
+            vec![
+                "--input",
+                r"C:\My Data\folder & 100%\input.csv",
+                "--label=a value with spaces"
+            ]
+        );
+    }
+
+    #[test]
+    fn exec_placeholders_require_all_and_only_declared_parameters() {
+        let missing = substitute_exec_args(&["{path}".to_string()], &HashMap::new()).unwrap_err();
+        assert!(missing.contains("missing required parameter 'path'"));
+
+        let unknown = substitute_exec_args(
+            &["{path}".to_string()],
+            &HashMap::from([
+                ("path".to_string(), "input.csv".to_string()),
+                ("other".to_string(), "unused".to_string()),
+            ]),
+        )
+        .unwrap_err();
+        assert!(unknown.contains("unknown parameter 'other' for this exec action"));
+    }
+
+    #[test]
+    fn exec_placeholders_validate_template_syntax() {
+        let unclosed = substitute_exec_args(&["{path".to_string()], &HashMap::new()).unwrap_err();
+        assert!(unclosed.contains("unclosed placeholder"));
+
+        let invalid =
+            substitute_exec_args(&["{bad-name}".to_string()], &HashMap::new()).unwrap_err();
+        assert!(invalid.contains("invalid placeholder"));
+    }
+
+    #[test]
+    fn shell_actions_reject_parameters() {
+        let error = command_spec(
+            &Action::Shell {
+                command: "git".to_string(),
+                args: vec!["checkout".to_string(), "{branch}".to_string()],
+            },
+            &HashMap::from([("branch".to_string(), "main".to_string())]),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("only for URL and exec actions"));
     }
 
     #[test]
