@@ -17,9 +17,15 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &App) {
         ])
         .split(frame.area());
 
-    let search_text = format!("Search: {}", app.filter_text());
-    let search_widget =
-        Paragraph::new(search_text).block(Block::default().borders(Borders::ALL).title("shunskay"));
+    let mut search_spans = vec![Span::raw(format!("Search: {}", app.filter_text()))];
+    if let Some(suggestion) = app.parameter_suggestion() {
+        search_spans.push(Span::styled(
+            suggestion,
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    let search_widget = Paragraph::new(Line::from(search_spans))
+        .block(Block::default().borders(Borders::ALL).title("shunskay"));
     frame.render_widget(search_widget, chunks[0]);
 
     let items: Vec<ListItem> = app
@@ -50,7 +56,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &App) {
     let help_text = app
         .status_message()
         .unwrap_or(
-            "Filter | URL args: --name=value | Enter: Run\nEsc: Hide | Ctrl+Alt+Space: Toggle | Ctrl+Q: Exit",
+            "Filter | --name=value | Tab: Complete | Enter: Run\nEsc: Hide | Ctrl+Alt+Space: Toggle | Ctrl+Q: Exit",
         );
     let help_widget = Paragraph::new(help_text).style(Style::default().fg(Color::DarkGray));
     frame.render_widget(help_widget, chunks[2]);

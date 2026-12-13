@@ -1,4 +1,7 @@
-use crate::config::{load_from_environment, CommandItem, Config};
+use crate::{
+    action,
+    config::{load_from_environment, CommandItem, Config},
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashMap;
 
@@ -52,6 +55,33 @@ impl App {
         self.status_message = Some(message);
     }
 
+    pub(crate) fn parameter_suggestion(&self) -> Option<String> {
+        let (query, parameter_text) = invocation_parts(&self.filter_text);
+        let commands = self.filtered_commands();
+        let command = commands.get(self.selected_index)?;
+        if !command.name.eq_ignore_ascii_case(query) {
+            return None;
+        }
+
+        let names = action::parameter_names(&command.action).ok()?;
+        if names.is_empty() {
+            return None;
+        }
+
+        let parameters = parse_parameters(parameter_text).ok()?;
+        if parameters
+            .keys()
+            .any(|parameter| !names.iter().any(|name| name == parameter))
+        {
+            return None;
+        }
+
+        names
+            .iter()
+            .find(|name| !parameters.contains_key(name.as_str()))
+            .map(|name| format!(" --{name}="))
+    }
+
     fn move_selection(&mut self, down: bool) {
         let command_count = self.filtered_commands().len();
         if command_count == 0 {
@@ -82,6 +112,13 @@ impl App {
 
         match key.code {
             KeyCode::Esc => AppEvent::Hide,
+            KeyCode::Tab => {
+                if let Some(suggestion) = self.parameter_suggestion() {
+                    self.filter_text.push_str(&suggestion);
+                    self.status_message = None;
+                }
+                AppEvent::Continue
+            }
             KeyCode::Down => {
                 self.move_selection(true);
                 AppEvent::Continue
@@ -239,6 +276,38 @@ mod tests {
         }
     }
 
+    fn parameter_test_app() -> App {
+        App {
+            config: Config {
+                commands: vec![
+                    CommandItem {
+                        name: "Open chapters".to_string(),
+                        action: Action::Url {
+                            target: "https://example.com/{workId}/{episodeId}".to_string(),
+                        },
+                    },
+                    CommandItem {
+                        name: "Open chapters archive".to_string(),
+                        action: Action::Exec {
+                            command: "python".to_string(),
+                            args: vec!["{path}".to_string(), "--format={format}".to_string()],
+                        },
+                    },
+                    CommandItem {
+                        name: "Git Status".to_string(),
+                        action: Action::Shell {
+                            command: "git".to_string(),
+                            args: vec!["status".to_string()],
+                        },
+                    },
+                ],
+            },
+            filter_text: String::new(),
+            selected_index: 0,
+            status_message: None,
+        }
+    }
+
     #[test]
     fn filtering_is_case_insensitive_and_empty_results_reset_selection() {
         let mut app = test_app();
@@ -348,5 +417,56 @@ mod tests {
         assert!(parse_parameters(r#"--query="unfinished"#)
             .unwrap_err()
             .contains("unclosed quote"));
+    }
+
+    #[test]
+    fn parameter_suggestion_requires_the_highlighted_command_name() {
+        let mut app = parameter_test_app();
+
+        app.filter_text = "Open chap".to_string();
+        assert_eq!(app.parameter_suggestion(), None);
+
+        app.filter_text = "Open chapters".to_string();
+        assert_eq!(app.parameter_suggestion().as_deref(), Some(" --workId="));
+
+        app.move_selection(true);
+        assert_eq!(app.parameter_suggestion(), None);
+        app.move_selection(false);
+        assert_eq!(app.parameter_suggestion().as_deref(), Some(" --workId="));
+    }
+
+    #[test]
+    fn parameter_suggestion_advances_for_url_and_exec_and_ignores_shell() {
+        let mut app = parameter_test_app();
+
+        app.filter_text = "Open chapters --workId=123".to_string();
+        assert_eq!(app.parameter_suggestion().as_deref(), Some(" --episodeId="));
+
+        app.filter_text = "Open chapters --workId=123 --episodeId=456".to_string();
+        assert_eq!(app.parameter_suggestion(), None);
+
+        app.filter_text = "Open chapters archive".to_string();
+        app.selected_index = 0;
+        assert_eq!(app.parameter_suggestion().as_deref(), Some(" --path="));
+
+        app.filter_text = "Open chapters archive --path=input.csv".to_string();
+        assert_eq!(app.parameter_suggestion().as_deref(), Some(" --format="));
+
+        app.filter_text = "Git Status".to_string();
+        app.selected_index = 0;
+        assert_eq!(app.parameter_suggestion(), None);
+    }
+
+    #[test]
+    fn tab_accepts_the_parameter_suggestion() {
+        let mut app = parameter_test_app();
+        app.filter_text = "Open chapters".to_string();
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Tab)),
+            AppEvent::Continue
+        ));
+        assert_eq!(app.filter_text, "Open chapters --workId=");
+        assert_eq!(app.parameter_suggestion(), None);
     }
 }

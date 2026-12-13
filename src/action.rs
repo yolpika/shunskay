@@ -111,6 +111,32 @@ pub(crate) fn execute(
         .map_err(|error| error.to_string())
 }
 
+pub(crate) fn parameter_names(action: &Action) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    let mut collect = |template: &str, template_kind: &str| -> Result<(), String> {
+        for part in parse_template(template, template_kind)? {
+            if let TemplatePart::Parameter(name) = part {
+                if !names.iter().any(|existing| existing == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        Ok(())
+    };
+
+    match action {
+        Action::Url { target } => collect(target, "URL template")?,
+        Action::Exec { args, .. } => {
+            for argument in args {
+                collect(argument, "exec argument template")?;
+            }
+        }
+        Action::Shell { .. } => {}
+    }
+
+    Ok(names)
+}
+
 fn substitute_url(target: &str, parameters: &HashMap<String, String>) -> Result<String, String> {
     let mut used_parameters = BTreeSet::new();
     let result = substitute_template(
@@ -145,17 +171,21 @@ fn substitute_exec_args(
     Ok(substituted_args)
 }
 
-fn substitute_template(
-    template: &str,
-    parameters: &HashMap<String, String>,
-    used_parameters: &mut BTreeSet<String>,
+enum TemplatePart<'a> {
+    Literal(&'a str),
+    Parameter(&'a str),
+}
+
+fn parse_template<'a>(
+    template: &'a str,
     template_kind: &str,
-    transform_value: fn(&str) -> String,
-) -> Result<String, String> {
-    let mut result = String::new();
+) -> Result<Vec<TemplatePart<'a>>, String> {
+    let mut parts = Vec::new();
     let mut remainder = template;
     while let Some(index) = remainder.find(['{', '}']) {
-        result.push_str(&remainder[..index]);
+        if index > 0 {
+            parts.push(TemplatePart::Literal(&remainder[..index]));
+        }
         if remainder.as_bytes()[index] == b'}' {
             return Err(format!("{template_kind} contains an unmatched '}}'"));
         }
@@ -171,14 +201,36 @@ fn substitute_template(
                 "{template_kind} has invalid placeholder '{{{name}}}'"
             ));
         }
-        let Some(value) = parameters.get(name) else {
-            return Err(format!("missing required parameter '{name}'"));
-        };
-        result.push_str(&transform_value(value));
-        used_parameters.insert(name.to_string());
+        parts.push(TemplatePart::Parameter(name));
         remainder = &remainder[placeholder_end + 1..];
     }
-    result.push_str(remainder);
+    if !remainder.is_empty() {
+        parts.push(TemplatePart::Literal(remainder));
+    }
+
+    Ok(parts)
+}
+
+fn substitute_template(
+    template: &str,
+    parameters: &HashMap<String, String>,
+    used_parameters: &mut BTreeSet<String>,
+    template_kind: &str,
+    transform_value: fn(&str) -> String,
+) -> Result<String, String> {
+    let mut result = String::new();
+    for part in parse_template(template, template_kind)? {
+        match part {
+            TemplatePart::Literal(text) => result.push_str(text),
+            TemplatePart::Parameter(name) => {
+                let Some(value) = parameters.get(name) else {
+                    return Err(format!("missing required parameter '{name}'"));
+                };
+                result.push_str(&transform_value(value));
+                used_parameters.insert(name.to_string());
+            }
+        }
+    }
 
     Ok(result)
 }
