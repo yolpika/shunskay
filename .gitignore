@@ -6,7 +6,7 @@ rustc-ice-*.txt
 **/*.rs.bk
 
 # Personal shunskay configuration
-/config.json
+/shunskay.conf
 
 # Windows
 Thumbs.db

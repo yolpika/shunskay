@@ -1,7 +1,7 @@
 use crate::config::{Action, CommandItem};
 use std::{
     collections::{BTreeSet, HashMap},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 #[cfg(windows)]
@@ -58,6 +58,7 @@ fn open_url(_target: &str) -> Result<(), String> {
 struct CommandSpec {
     program: String,
     args: Vec<String>,
+    suppress_console_output: bool,
 }
 
 fn command_spec(
@@ -69,6 +70,7 @@ fn command_spec(
         Action::Exec { command, args } => Ok(Some(CommandSpec {
             program: exec_program(command),
             args: substitute_exec_args(args, parameters)?,
+            suppress_console_output: true,
         })),
         Action::Shell { command, args } => {
             if !parameters.is_empty() {
@@ -88,6 +90,7 @@ fn command_spec(
             Ok(Some(CommandSpec {
                 program: String::from("cmd.exe"),
                 args: command_args,
+                suppress_console_output: false,
             }))
         }
     }
@@ -104,8 +107,30 @@ pub(crate) fn execute(
     let Some(spec) = command_spec(&item.action, parameters)? else {
         return Err("no process is configured for this action".to_string());
     };
-    Command::new(spec.program)
-        .args(spec.args)
+
+    let CommandSpec {
+        program,
+        args,
+        suppress_console_output,
+    } = spec;
+    let mut process = Command::new(program);
+    process.args(args);
+    if suppress_console_output {
+        process
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            process.creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+
+    process
         .spawn()
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -287,6 +312,7 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(direct.program, r"C:\Program Files\Editor\editor");
         assert_eq!(direct.args, vec!["project folder"]);
+        assert!(direct.suppress_console_output);
 
         let shell = command_spec(
             &Action::Shell {
@@ -302,6 +328,7 @@ mod tests {
             shell.args,
             vec!["/c", "start", "", "cmd.exe", "/k", "git", "status"]
         );
+        assert!(!shell.suppress_console_output);
 
         let url = command_spec(
             &Action::Url {

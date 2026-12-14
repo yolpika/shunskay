@@ -18,7 +18,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &App) {
         .split(frame.area());
 
     let mut search_spans = vec![Span::raw(format!("Search: {}", app.filter_text()))];
-    if let Some(suggestion) = app.parameter_suggestion() {
+    if let Some(suggestion) = app.input_suggestion() {
         search_spans.push(Span::styled(
             suggestion,
             Style::default().fg(Color::DarkGray),

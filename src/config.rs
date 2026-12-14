@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const CONFIG_FILE_NAME: &str = "shunskay.conf";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CommandItem {
     pub(crate) name: String,
@@ -129,9 +131,9 @@ fn config_candidates(
     let paths = [
         executable
             .and_then(Path::parent)
-            .map(|directory| directory.join("config.json")),
-        current_dir.map(|directory| directory.join("config.json")),
-        home_dir.map(|directory| directory.join(".shunskay").join("config.json")),
+            .map(|directory| directory.join(CONFIG_FILE_NAME)),
+        current_dir.map(|directory| directory.join(CONFIG_FILE_NAME)),
+        home_dir.map(|directory| directory.join(".shunskay").join(CONFIG_FILE_NAME)),
     ];
 
     for path in paths.into_iter().flatten() {
@@ -158,11 +160,13 @@ fn load_config(paths: impl IntoIterator<Item = PathBuf>) -> Result<Config, Strin
     }
 
     if paths.is_empty() {
-        return Err("could not determine where to look for config.json".to_string());
+        return Err(format!(
+            "could not determine where to look for {CONFIG_FILE_NAME}"
+        ));
     }
 
     Err(format!(
-        "config.json not found; searched: {}",
+        "{CONFIG_FILE_NAME} not found; searched: {}",
         paths
             .iter()
             .map(|path| path.display().to_string())
@@ -241,8 +245,8 @@ mod tests {
         assert_eq!(
             config_candidates(Some(&exe), Some(&cwd), Some(&home)),
             vec![
-                root.join("bin").join("config.json"),
-                root.join("home").join(".shunskay").join("config.json"),
+                root.join("bin").join(CONFIG_FILE_NAME),
+                root.join("home").join(".shunskay").join(CONFIG_FILE_NAME),
             ]
         );
     }
@@ -277,6 +281,16 @@ mod tests {
     }
 
     #[test]
+    fn shunskay_conf_file_contains_json_configuration() {
+        let root = TestDirectory::new();
+        let path = root.0.join(CONFIG_FILE_NAME);
+        write_named_config(&path, "Example");
+
+        let config = load_config([path]).unwrap();
+        assert_eq!(config.commands[0].name, "Example");
+    }
+
+    #[test]
     fn invalid_preferred_config_is_reported_instead_of_falling_through() {
         let root = TestDirectory::new();
         let exe_dir = root.0.join("exe");
@@ -285,11 +299,11 @@ mod tests {
         fs::create_dir_all(&exe_dir).unwrap();
         fs::create_dir_all(&current_dir).unwrap();
         fs::create_dir_all(&home_dir).unwrap();
-        fs::write(exe_dir.join("config.json"), "{bad json").unwrap();
-        write_named_config(&current_dir.join("config.json"), "Working directory");
+        fs::write(exe_dir.join(CONFIG_FILE_NAME), "{bad json").unwrap();
+        write_named_config(&current_dir.join(CONFIG_FILE_NAME), "Working directory");
         fs::create_dir_all(home_dir.join(".shunskay")).unwrap();
         write_named_config(
-            &home_dir.join(".shunskay").join("config.json"),
+            &home_dir.join(".shunskay").join(CONFIG_FILE_NAME),
             "Home config",
         );
 
@@ -297,7 +311,7 @@ mod tests {
         let paths = config_candidates(Some(&executable), Some(&current_dir), Some(&home_dir));
         let error = load_config(paths).unwrap_err();
 
-        assert!(error.contains(&exe_dir.join("config.json").display().to_string()));
+        assert!(error.contains(&exe_dir.join(CONFIG_FILE_NAME).display().to_string()));
         assert!(error.contains("invalid JSON"));
     }
 
@@ -305,8 +319,8 @@ mod tests {
     fn missing_config_is_reported_without_internal_defaults() {
         let root = TestDirectory::new();
 
-        let error = load_config([root.0.join("missing.json")]).unwrap_err();
-        assert!(error.contains("config.json not found"));
+        let error = load_config([root.0.join(CONFIG_FILE_NAME)]).unwrap_err();
+        assert!(error.contains("shunskay.conf not found"));
     }
 
     #[test]

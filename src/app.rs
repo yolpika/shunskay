@@ -55,6 +55,29 @@ impl App {
         self.status_message = Some(message);
     }
 
+    pub(crate) fn input_suggestion(&self) -> Option<String> {
+        self.command_completion_suggestion()
+            .or_else(|| self.parameter_suggestion())
+    }
+
+    fn command_completion_suggestion(&self) -> Option<String> {
+        let (query, parameter_text) = invocation_parts(&self.filter_text);
+        if query.is_empty() || !parameter_text.is_empty() {
+            return None;
+        }
+
+        let commands = self.filtered_commands();
+        let [command] = commands.as_slice() else {
+            return None;
+        };
+        if self.selected_index != 0 {
+            return None;
+        }
+
+        let suffix = command_name_suffix(&command.name, query)?;
+        (!suffix.is_empty()).then_some(suffix)
+    }
+
     pub(crate) fn parameter_suggestion(&self) -> Option<String> {
         let (query, parameter_text) = invocation_parts(&self.filter_text);
         let commands = self.filtered_commands();
@@ -113,7 +136,7 @@ impl App {
         match key.code {
             KeyCode::Esc => AppEvent::Hide,
             KeyCode::Tab => {
-                if let Some(suggestion) = self.parameter_suggestion() {
+                if let Some(suggestion) = self.input_suggestion() {
                     self.filter_text.push_str(&suggestion);
                     self.status_message = None;
                 }
@@ -158,6 +181,21 @@ impl App {
             _ => AppEvent::Continue,
         }
     }
+}
+
+fn command_name_suffix<'a>(command_name: &'a str, query: &str) -> Option<String> {
+    let mut command_chars = command_name.char_indices();
+    let mut suffix_start = 0;
+
+    for query_character in query.chars() {
+        let (index, command_character) = command_chars.next()?;
+        if !command_character.eq_ignore_ascii_case(&query_character) {
+            return None;
+        }
+        suffix_start = index + command_character.len_utf8();
+    }
+
+    Some(command_name[suffix_start..].to_string())
 }
 
 fn command_query(input: &str) -> &str {
@@ -468,5 +506,57 @@ mod tests {
         ));
         assert_eq!(app.filter_text, "Open chapters --workId=");
         assert_eq!(app.parameter_suggestion(), None);
+    }
+
+    #[test]
+    fn command_completion_appears_only_for_a_unique_prefix_match() {
+        let mut app = parameter_test_app();
+
+        app.filter_text = "Open chapters ar".to_string();
+        assert_eq!(app.input_suggestion().as_deref(), Some("chive"));
+
+        app.filter_text = "chap".to_string();
+        assert_eq!(app.input_suggestion(), None);
+
+        app.filter_text = "archive".to_string();
+        assert_eq!(app.input_suggestion(), None);
+
+        app.filter_text = "Open chapters ar --path=file".to_string();
+        assert_eq!(app.input_suggestion(), None);
+    }
+
+    #[test]
+    fn tab_completes_command_name_before_suggesting_its_parameters() {
+        let mut app = parameter_test_app();
+        app.filter_text = "Open chapters ar".to_string();
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Tab)),
+            AppEvent::Continue
+        ));
+        assert_eq!(app.filter_text, "Open chapters archive");
+        assert_eq!(app.input_suggestion().as_deref(), Some(" --path="));
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Tab)),
+            AppEvent::Continue
+        ));
+        assert_eq!(app.filter_text, "Open chapters archive --path=");
+    }
+
+    #[test]
+    fn command_completion_is_case_insensitive_and_preserves_non_ascii_names() {
+        let mut app = parameter_test_app();
+        app.filter_text = "open chapters ar".to_string();
+        assert_eq!(app.input_suggestion().as_deref(), Some("chive"));
+
+        app.config.commands = vec![CommandItem {
+            name: "検索 ファイル".to_string(),
+            action: Action::Url {
+                target: "https://example.com/{id}".to_string(),
+            },
+        }];
+        app.filter_text = "検索 ".to_string();
+        assert_eq!(app.input_suggestion().as_deref(), Some("ファイル"));
     }
 }
