@@ -55,6 +55,11 @@ impl App {
         self.status_message = Some(message);
     }
 
+    pub(crate) fn clear_search(&mut self) {
+        self.filter_text.clear();
+        self.selected_index = 0;
+    }
+
     pub(crate) fn input_suggestion(&self) -> Option<String> {
         self.command_completion_suggestion()
             .or_else(|| self.parameter_suggestion())
@@ -418,6 +423,18 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
             AppEvent::Quit
         ));
+    }
+
+    #[test]
+    fn clearing_search_resets_the_filter_and_selection() {
+        let mut app = test_app();
+        app.filter_text = "Git Status".to_string();
+        app.selected_index = 1;
+
+        app.clear_search();
+
+        assert!(app.filter_text().is_empty());
+        assert_eq!(app.selected_index(), 0);
     }
 
     #[test]

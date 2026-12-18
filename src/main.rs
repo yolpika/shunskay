@@ -130,6 +130,7 @@ fn run_tui(
                                     Ok(()) => format!("Started: {name}"),
                                     Err(error) => format!("Could not start {name}: {error}"),
                                 };
+                                app.clear_search();
                                 app.set_status_message(message);
                             }
                             AppEvent::Continue => {}
